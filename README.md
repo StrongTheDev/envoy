@@ -22,8 +22,10 @@ embeds the app icon and version info into `envoy.exe` through `build.rs` (`winre
 - **User / System / Conflicts tabs.** Conflicts lists names defined in both scopes
   and which value wins (the user value, except `PATH`, which is system + user).
 - **Variable table.** Raw value with the `%VAR%` expansion underneath in red.
-  Secrets are masked until revealed. Search, plus All / Lists / Secrets / Issues filters.
-- **List editor.** Check, reorder (arrows or drag the grip), remove and add entries.
+  Secrets are masked until revealed. Search highlights matches in names, values and list
+  entries, plus All / Lists / Secrets / Issues filters.
+- **List editor.** Check, reorder (arrows or drag the grip), edit in place (pencil or
+  double-click), remove and add entries. The add field stays pinned at the bottom.
   "Move to new variable" splits selected entries into their own variable and
   leaves a `%NAME%` reference in their place.
 - **Background validation.** Folders that do not exist, references to undefined
@@ -34,6 +36,20 @@ embeds the app icon and version info into `envoy.exe` through `build.rs` (`winre
 - **Import / Export** as `.json`, `.env`, `.reg`, or a PowerShell script (export only).
 - **Backups** under `%APPDATA%\Envoy\backups`; restoring stages the snapshot as
   pending changes.
+
+## How `%VAR%` references expand
+
+Windows builds a new process's environment one scope at a time (system, then user).
+It sets every `REG_SZ` value first, then expands each `REG_EXPAND_SZ` value **once, in
+registry order**, which is the order the values were created. So an expand variable that
+refers to another expand variable only resolves when that one was created earlier;
+otherwise programs see the literal `%NAME%` text.
+
+Envoy follows the same rules. The red expansion is what Windows will actually produce.
+When applying, Envoy deletes and re-creates values where needed so references resolve:
+for example, a new variable made with "Move to new variable" is written before the
+`Path` that refers to it. Variables that were already out of order are flagged, and
+"Fix order" in the status bar queues them for re-creation. Their values don't change.
 
 ## Elevation
 
@@ -56,8 +72,9 @@ session shows one UAC prompt: Envoy starts an elevated copy of itself
 | `theme.rs`, `widgets.rs` | Palette (light and dark), fonts, icons, custom controls |
 | `build.rs` | Embeds `assets/envoy.ico` and version info into the exe |
 
-`cargo test` runs the unit tests. `cargo test -- --ignored` additionally writes and
-removes a throwaway user variable in the real registry.
+`cargo test` runs the unit tests. `cargo test -- --ignored --test-threads=1` also runs
+two tests against the real registry: they write throwaway user variables, check how
+Windows expands them, and remove them.
 
 ## Fonts and icon
 

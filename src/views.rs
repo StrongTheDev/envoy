@@ -215,7 +215,7 @@ impl App {
                 let masked = v.secret && !self.reveal.contains(&(scope, v.var.name.clone()));
                 let hit = q.is_empty()
                     || v.var.name.to_lowercase().contains(&q)
-                    || (!masked && v.var.value.to_lowercase().contains(&q));
+                    || (!masked && (v.var.value.to_lowercase().contains(&q) || v.exp.to_lowercase().contains(&q)));
                 hit && match self.filter {
                     Filter::All => true,
                     Filter::Lists => v.is_list,
@@ -236,13 +236,13 @@ impl App {
                     });
                 }
                 for v in rows {
-                    self.var_row(ui, scope, v);
+                    self.var_row(ui, scope, v, &q);
                 }
             });
         });
     }
 
-    fn var_row(&mut self, ui: &mut Ui, scope: Scope, v: &VarInfo) {
+    fn var_row(&mut self, ui: &mut Ui, scope: Scope, v: &VarInfo, q: &str) {
         let p = self.pal;
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
         if !ui.is_rect_visible(rect) {
@@ -262,7 +262,7 @@ impl App {
         let x = rect.left() + 16.0;
         let top = rect.top() + 10.0;
         let room = NAME_COL - 12.0 - if v.issue.is_some() { 24.0 } else { 0.0 };
-        let galley = elided(ui, name, theme::mono_bold(13.5), p.text, room);
+        let galley = elided_hl(ui, name, theme::mono_bold(13.5), p.text, room, q, p.hl);
         let name_size = galley.size();
         ui.painter().galley(pos2(x, top), galley, p.text);
         if let Some(issue) = &v.issue {
@@ -274,21 +274,30 @@ impl App {
         let tag_y = top + 22.0;
         let kind = if v.is_list { format!("{} entries · list", v.entries.len()) } else { "text".to_owned() };
         let t = paint_tag(ui, &p, pos2(x, tag_y), &kind, TagKind::Neutral);
+        let key = (scope, name.clone());
+        let masked = v.secret && !self.reveal.contains(&key);
+        let mut tag_x = t.right() + 6.0;
         if v.secret {
-            paint_tag(ui, &p, pos2(t.right() + 6.0, tag_y), "secret", TagKind::Accent);
+            tag_x = paint_tag(ui, &p, pos2(tag_x, tag_y), "secret", TagKind::Accent).right() + 6.0;
+        }
+        if v.is_list && !q.is_empty() && !masked {
+            let hits = v.entries.iter().filter(|e| entry_matches(e, q)).count();
+            if hits > 0 {
+                let text = format!("{hits} match{}", if hits == 1 { "" } else { "es" });
+                paint_tag(ui, &p, pos2(tag_x, tag_y), &text, TagKind::Accent);
+            }
         }
 
         // Value, with the expansion underneath.
-        let key = (scope, name.clone());
-        let masked = v.secret && !self.reveal.contains(&key);
         let vx = x + NAME_COL;
         let vw = rect.right() - 16.0 - ACTIONS_COL - 12.0 - vx;
         let raw = if masked { MASK } else { v.var.value.as_str() };
-        let galley = elided(ui, raw, theme::mono(12.5), p.text, vw);
+        let hq = if masked { "" } else { q };
+        let galley = elided_hl(ui, raw, theme::mono(12.5), p.text, vw, hq, p.hl);
         let line_h = galley.size().y;
         ui.painter().galley(pos2(vx, top), galley, p.text);
         if !masked && v.exp != v.var.value {
-            let galley = elided(ui, &v.exp, theme::mono(12.5), p.a700, vw);
+            let galley = elided_hl(ui, &v.exp, theme::mono(12.5), p.a700, vw, hq, p.hl);
             ui.painter().galley(pos2(vx, top + line_h + 3.0), galley, p.a700);
         }
 
@@ -503,12 +512,18 @@ impl App {
         });
 
         let bar = (n_checked > 0).then(|| cut_bottom(&mut r, 58.0));
+        // Always visible, however far the list is scrolled.
+        let add = cut_bottom(&mut r, 62.0);
+        ui.painter().hline(add.x_range(), add.top() + 0.5, Stroke::new(1.0, p.divider));
+        region(ui, add, |ui| self.add_entry_row(ui, scope, &name));
 
         region(ui, r, |ui| {
             ScrollArea::vertical().id_salt(("entries", scope, name.as_str())).auto_shrink(false).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 self.entry_rows(ui, scope, v);
-                self.add_entry_row(ui, scope, &name);
+                if std::mem::take(&mut self.entries_to_end) {
+                    ui.scroll_to_cursor(Some(Align::BOTTOM));
+                }
             });
         });
 
@@ -545,22 +560,35 @@ impl App {
         let name = v.var.name.as_str();
         let w = ui.available_width();
         let text_x = 16.0 + 16.0 + 8.0 + 16.0 + 8.0;
-        let buttons_w = 26.0 * 3.0;
+        let buttons_w = 26.0 * 4.0;
         let text_w = w - text_x - buttons_w - 16.0 - 6.0;
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let base = ui.scope_id().with(("entry", scope, name));
         let count = v.entries.len();
         let mut drop_on: Option<usize> = None;
         let mut last_bottom = ui.cursor().top();
+        let q = self.query.trim().to_lowercase();
+        // Scroll to the first match once per new query.
+        let mut seek = !q.is_empty() && q != self.scrolled_query;
+        let mut commit: Option<(usize, String)> = None;
 
         for (i, e) in v.entries.iter().enumerate() {
+            let editing = self.editing.as_ref().is_some_and(|(at, _)| *at == i);
             let font = theme::mono(12.0);
-            let raw = wrapped(ui, &e.raw, font.clone(), p.text, text_w, 4);
-            let exp = (e.exp != e.raw).then(|| wrapped(ui, &e.exp, font, p.a700, text_w, 4));
+            let raw = wrapped_hl(ui, &e.raw, font.clone(), p.text, text_w, 4, &q, p.hl);
+            let exp = (e.exp != e.raw).then(|| wrapped_hl(ui, &e.exp, font, p.a700, text_w, 4, &q, p.hl));
             let text_h = raw.size().y + exp.as_ref().map_or(0.0, |g| g.size().y + 1.0);
-            let h = (text_h + if e.issue.is_some() { 19.0 } else { 0.0 } + 20.0).max(42.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+            let h = if editing {
+                52.0
+            } else {
+                (text_h + if e.issue.is_some() { 19.0 } else { 0.0 } + 20.0).max(42.0)
+            };
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
             last_bottom = rect.bottom();
+            if seek && entry_matches(e, &q) {
+                ui.scroll_to_rect(rect, Some(Align::Center));
+                seek = false;
+            }
 
             // Where would a dragged entry land?
             if let (Some(from), Some(pos)) = (self.drag, pointer)
@@ -573,13 +601,13 @@ impl App {
                     ui.painter().hline(rect.x_range(), y, Stroke::new(3.0, p.accent));
                 }
             }
-            if !ui.is_rect_visible(rect) {
+            if !ui.is_rect_visible(rect) && !editing {
                 continue;
             }
 
             let checked = self.checked.contains(&i);
             let dragging = self.drag == Some(i);
-            if dragging {
+            if dragging || editing {
                 ui.painter().rect_filled(rect, 0.0, p.surface);
             } else if checked {
                 ui.painter().rect_filled(rect, 0.0, p.a100);
@@ -608,18 +636,47 @@ impl App {
             }
 
             let tx = rect.left() + text_x;
-            let mut y = top;
-            let raw_h = raw.size().y;
-            ui.painter().galley(pos2(tx, y), raw, p.text.gamma_multiply(fade));
-            y += raw_h + 1.0;
-            if let Some(g) = exp {
-                let gh = g.size().y;
-                ui.painter().galley(pos2(tx, y), g, p.a700);
-                y += gh + 1.0;
-            }
-            if let Some(issue) = e.issue {
-                paint_icon(ui, Icon::Warn, pos2(tx + 6.0, y + 9.0), 12.0, p.a700);
-                ui.painter().text(pos2(tx + 17.0, y + 9.0), Align2::LEFT_CENTER, issue.label(), theme::semi(11.0), p.a700);
+            if editing {
+                // In-place editor: Enter or clicking away saves, Escape cancels.
+                let field_rect = Rect::from_min_max(pos2(tx - 4.0, rect.top() + 8.0), pos2(tx + text_w, rect.bottom() - 8.0));
+                let (cancel, save) = region(ui, field_rect, |ui| {
+                    let (_, text) = self.editing.as_mut().expect("editing this row");
+                    let field = text_input(ui, &p, text, "Entry", field_rect.width(), theme::mono(12.0));
+                    if std::mem::take(&mut self.editing_focus) {
+                        field.request_focus();
+                    }
+                    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    (esc, field.lost_focus() && !esc)
+                });
+                if cancel {
+                    self.editing = None;
+                } else if save {
+                    commit = self.editing.clone();
+                }
+            } else {
+                let mut y = top;
+                let raw_h = raw.size().y;
+                ui.painter().galley(pos2(tx, y), raw, p.text.gamma_multiply(fade));
+                y += raw_h + 1.0;
+                if let Some(g) = exp {
+                    let gh = g.size().y;
+                    ui.painter().galley(pos2(tx, y), g, p.a700);
+                    y += gh + 1.0;
+                }
+                if let Some(issue) = e.issue {
+                    paint_icon(ui, Icon::Warn, pos2(tx + 6.0, y + 9.0), 12.0, p.a700);
+                    let r = ui.painter().text(
+                        pos2(tx + 17.0, y + 9.0),
+                        Align2::LEFT_CENTER,
+                        issue.short(),
+                        theme::semi(11.0),
+                        p.a700,
+                    );
+                    ui.interact(r, base.with(("issue", i)), Sense::hover()).on_hover_text(issue.label());
+                }
+                if resp.double_clicked() {
+                    self.start_entry_edit(i, &e.raw);
+                }
             }
 
             let mut bx = rect.right() - 16.0 - buttons_w;
@@ -628,7 +685,17 @@ impl App {
                 bx += 26.0;
                 r
             };
-            let (up, down, remove) = (slot(), slot(), slot());
+            let (edit, up, down, remove) = (slot(), slot(), slot(), slot());
+            if editing {
+                if icon_btn_at(ui, edit, base.with(("save", i)), Icon::Check, p.text).on_hover_text("Save (Enter)").clicked() {
+                    commit = self.editing.clone();
+                }
+            } else if icon_btn_at(ui, edit, base.with(("edit", i)), Icon::Edit, p.text)
+                .on_hover_text("Edit this entry (or double-click it)")
+                .clicked()
+            {
+                self.start_entry_edit(i, &e.raw);
+            }
             if i > 0 {
                 if icon_btn_at(ui, up, base.with(("up", i)), Icon::Up, p.text).on_hover_text("Move up").clicked() {
                     self.move_entry(scope, name, i, i - 1);
@@ -646,6 +713,12 @@ impl App {
             if icon_btn_at(ui, remove, base.with(("remove", i)), Icon::Close, p.text).on_hover_text("Remove").clicked() {
                 self.remove_entry(scope, name, i);
             }
+        }
+        if !q.is_empty() {
+            self.scrolled_query = q;
+        }
+        if let Some((i, text)) = commit {
+            self.replace_entry(scope, name, i, &text);
         }
 
         // Finish (or continue) a drag.
@@ -676,6 +749,7 @@ impl App {
                     if !new.is_empty() {
                         self.edit_list(scope, name, |items| items.extend(new));
                         self.new_entry.clear();
+                        self.entries_to_end = true;
                         if enter {
                             field.request_focus();
                         }
@@ -715,14 +789,35 @@ impl App {
                     ui.add_space(8.0);
                     // Whatever room is left goes to the message; hovering it lists what will be written.
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let summary: Vec<String> = d
-                            .changes
-                            .iter()
-                            .map(|c| {
-                                let verb = if c.op == crate::model::ChangeOp::Delete { "delete" } else { "set" };
-                                format!("{} · {verb} {}", c.scope.label(), c.name)
-                            })
-                            .collect();
+                        // A delete followed by a set of the same variable is one re-create.
+                        let mut summary: Vec<String> = Vec::new();
+                        let mut i = 0;
+                        while i < d.changes.len() {
+                            let c = &d.changes[i];
+                            let is_del = c.op == crate::model::ChangeOp::Delete;
+                            let next_sets_same = d
+                                .changes
+                                .get(i + 1)
+                                .is_some_and(|n| n.scope == c.scope && ieq(&n.name, &c.name) && n.op != c.op);
+                            let line = if is_del && next_sets_same {
+                                let n = &d.changes[i + 1];
+                                let saved = self.saved.find(c.scope, &c.name);
+                                let same = saved.is_some_and(|o| {
+                                    crate::model::ChangeOp::Set { value: o.value.clone(), expand: o.expand } == n.op
+                                        && o.name == n.name
+                                });
+                                i += 1;
+                                if same {
+                                    format!("{} · re-create {} (so its references expand)", c.scope.label(), n.name)
+                                } else {
+                                    format!("{} · set {} (re-created)", c.scope.label(), n.name)
+                                }
+                            } else {
+                                format!("{} · {} {}", c.scope.label(), if is_del { "delete" } else { "set" }, c.name)
+                            };
+                            summary.push(line);
+                            i += 1;
+                        }
                         ui.add(egui::Label::new(RichText::new(text).font(theme::semi(14.0)).color(p.bg)).truncate())
                             .on_hover_text(summary.join("\n"));
                     });
@@ -770,6 +865,41 @@ impl App {
                         .on_hover_cursor(CursorIcon::PointingHand);
                     if again.clicked() {
                         self.recheck_paths();
+                    }
+                }
+                let n = d.misordered.len();
+                if n > 0 {
+                    ui.add_space(6.0);
+                    icon(ui, Icon::Warn, 14.0, p.a700);
+                    let text = format!(
+                        "{n} variable{} won't fully expand",
+                        if n == 1 { "" } else { "s" }
+                    );
+                    let names: Vec<String> = d
+                        .misordered
+                        .iter()
+                        .map(|(scope, name)| {
+                            let shown = d.find(*scope, name).map_or(name.as_str(), |v| v.var.name.as_str());
+                            format!("{} · {shown}", scope.label())
+                        })
+                        .collect();
+                    label(ui, text, theme::semi(12.0), p.a700).on_hover_text(format!(
+                        "Windows expands %VAR% references in the order variables were created, so these                          refer to one it hasn't set yet:
+{}",
+                        names.join("
+")
+                    ));
+                    let fix = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new("Fix order").font(theme::semi(12.0)).color(p.a700).underline(),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_text("Re-create them after what they refer to when you apply. Values don't change.")
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if fix.clicked() {
+                        self.fix_order();
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -822,6 +952,11 @@ impl App {
 }
 
 /// A full-width notice above the table; takes its height off the top of `r`.
+/// Whether a list entry (raw or expanded) contains the lowercase query.
+fn entry_matches(e: &crate::app::EntryInfo, q: &str) -> bool {
+    e.raw.to_lowercase().contains(q) || e.exp.to_lowercase().contains(q)
+}
+
 fn banner(ui: &mut Ui, p: &Palette, r: &mut Rect, icon: Icon, lead: &str, rest: &str) {
     let mut job = spans(&[(lead, theme::semi(13.0), p.a900), (rest, theme::body(13.0), p.a900)]);
     job.wrap.max_width = (r.width() - 32.0 - 30.0).max(100.0);
