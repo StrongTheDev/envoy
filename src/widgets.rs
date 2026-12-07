@@ -69,7 +69,35 @@ pub fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32)
 
 /// Wraps anywhere (paths have no spaces to break at); at most `max_rows` lines.
 pub fn wrapped(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32, max_rows: usize) -> Arc<Galley> {
-    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(font, color));
+    wrapped_hl(ui, text, font, color, max_width, max_rows, "", Color32::TRANSPARENT)
+}
+
+/// Like [`elided`], with every case-insensitive match of `query` on a `hl` background.
+pub fn elided_hl(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32, query: &str, hl: Color32) -> Arc<Galley> {
+    wrapped_hl(ui, text, font, color, max_width, 1, query, hl)
+}
+
+/// Like [`wrapped`], with every case-insensitive match of `query` on a `hl` background.
+#[allow(clippy::too_many_arguments)]
+pub fn wrapped_hl(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    max_rows: usize,
+    query: &str,
+    hl: Color32,
+) -> Arc<Galley> {
+    let plain = TextFormat::simple(font, color);
+    let mut job = LayoutJob::default();
+    let mut last = 0;
+    for (start, end) in matches(text, query) {
+        job.append(&text[last..start], 0.0, plain.clone());
+        job.append(&text[start..end], 0.0, TextFormat { background: hl, ..plain.clone() });
+        last = end;
+    }
+    job.append(&text[last..], 0.0, plain);
     job.wrap = TextWrapping {
         max_width: max_width.max(8.0),
         max_rows,
@@ -77,6 +105,23 @@ pub fn wrapped(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32
         overflow_character: Some('…'),
     };
     ui.painter().layout_job(job)
+}
+
+/// Byte ranges of the non-overlapping, ASCII-case-insensitive matches of `query` in `text`.
+pub fn matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if query.is_empty() {
+        return out;
+    }
+    // ASCII lowercasing keeps byte offsets identical, so ranges index `text` directly.
+    let (hay, needle) = (text.to_ascii_lowercase(), query.to_ascii_lowercase());
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(&needle) {
+        let start = from + i;
+        out.push((start, start + needle.len()));
+        from = start + needle.len();
+    }
+    out
 }
 
 // ───────────────────────────── icons ─────────────────────────────

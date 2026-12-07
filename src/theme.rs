@@ -32,6 +32,8 @@ pub struct Palette {
     pub a700: Color32,
     pub a800: Color32,
     pub a900: Color32,
+    /// Background behind search matches.
+    pub hl: Color32,
 }
 
 impl Palette {
@@ -54,6 +56,7 @@ impl Palette {
             a700: hex(0xae1800),
             a800: hex(0x7c1405),
             a900: hex(0x4d170e),
+            hl: hex(0xffcfc4),
         }
     }
 
@@ -78,6 +81,7 @@ impl Palette {
             a700: hex(0xff9783),
             a800: hex(0xffc4b8),
             a900: hex(0xffe0d9),
+            hl: hex(0x7a2613),
         }
     }
 

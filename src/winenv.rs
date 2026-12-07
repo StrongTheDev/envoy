@@ -57,7 +57,7 @@ pub fn read_scope(scope: Scope) -> io::Result<Vec<Var>> {
         }
         vars.push(Var { name, value: decode_utf16(&val.bytes), expand });
     }
-    vars.sort_by_key(|v| v.name.to_lowercase());
+    // Registry order matters: Windows expands REG_EXPAND_SZ values in this order.
     Ok(vars)
 }
 
@@ -65,7 +65,10 @@ pub fn read_all() -> io::Result<EnvSet> {
     Ok(EnvSet { user: read_scope(Scope::User)?, system: read_scope(Scope::System)? })
 }
 
-/// Write a set of changes. Stops at the first failure.
+/// Write a set of changes, strictly in order. Stops at the first failure.
+///
+/// Order matters: a delete followed by a set re-creates a value at the end of the key,
+/// which is how [`crate::model::plan`] makes `%VAR%` references resolve.
 pub fn apply_changes(changes: &[Change]) -> Result<(), String> {
     for scope in Scope::ALL {
         let mine: Vec<&Change> = changes.iter().filter(|c| c.scope == scope).collect();
@@ -74,23 +77,21 @@ pub fn apply_changes(changes: &[Change]) -> Result<(), String> {
         }
         let key = open(scope, KEY_SET_VALUE | KEY_QUERY_VALUE)
             .map_err(|e| format!("Cannot open the {} environment for writing: {e}", scope.lower()))?;
-        // Deletes first so a case-only rename ends up with the new spelling.
-        for c in mine.iter().filter(|c| c.op == ChangeOp::Delete) {
-            match key.delete_value(&c.name) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("Cannot delete {}: {e}", c.name)),
-            }
-        }
-        for c in &mine {
-            if let ChangeOp::Set { value, expand } = &c.op {
-                let bytes: Vec<u8> = wide(value).iter().flat_map(|u| u.to_le_bytes()).collect();
-                let val = RegValue {
-                    bytes: Cow::Owned(bytes),
-                    vtype: if *expand { REG_EXPAND_SZ } else { REG_SZ },
-                };
-                key.set_raw_value(&c.name, &val)
-                    .map_err(|e| format!("Cannot write {}: {e}", c.name))?;
+        for c in mine {
+            match &c.op {
+                ChangeOp::Delete => match key.delete_value(&c.name) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Cannot delete {}: {e}", c.name)),
+                },
+                ChangeOp::Set { value, expand } => {
+                    let bytes: Vec<u8> = wide(value).iter().flat_map(|u| u.to_le_bytes()).collect();
+                    let val = RegValue {
+                        bytes: Cow::Owned(bytes),
+                        vtype: if *expand { REG_EXPAND_SZ } else { REG_SZ },
+                    };
+                    key.set_raw_value(&c.name, &val).map_err(|e| format!("Cannot write {}: {e}", c.name))?;
+                }
             }
         }
     }
@@ -299,6 +300,83 @@ mod tests {
         apply_changes(&[del("Envoy_SelfTest_Tmp")]).unwrap();
         assert!(find().is_none());
         apply_changes(&[del(name)]).unwrap(); // deleting something absent is fine
+    }
+
+    /// The environment Windows would give a new process of this user, built from the registry.
+    fn fresh_block() -> Vec<(String, String)> {
+        use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+        use windows_sys::Win32::Security::TOKEN_DUPLICATE;
+        let mut out = Vec::new();
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            assert!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut token) != 0);
+            let mut block: *mut std::ffi::c_void = std::ptr::null_mut();
+            assert!(CreateEnvironmentBlock(&mut block, token, 0) != 0);
+            let mut p = block as *const u16;
+            loop {
+                let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                if len == 0 {
+                    break;
+                }
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                if let Some((k, v)) = s.split_once('=') {
+                    out.push((k.to_owned(), v.to_owned()));
+                }
+                p = p.add(len + 1);
+            }
+            DestroyEnvironmentBlock(block);
+            CloseHandle(token);
+        }
+        out
+    }
+
+    /// Applies a plan to the real registry and checks that Windows itself resolves the
+    /// reference. Run on purpose with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn windows_resolves_references_after_a_planned_apply() {
+        use crate::model::plan;
+        let (host, new) = ("ENVOY_SELFTEST_HOST", "ENVOY_SELFTEST_NEW");
+        let set = |name: &str, value: &str| Change {
+            scope: Scope::User,
+            name: name.into(),
+            op: ChangeOp::Set { value: value.into(), expand: true },
+        };
+        let cleanup = || {
+            let del = |n: &str| Change { scope: Scope::User, name: n.into(), op: ChangeOp::Delete };
+            apply_changes(&[del(host), del(new)]).unwrap();
+        };
+        let get = |n: &str| fresh_block().into_iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v);
+
+        // An existing variable (like Path) that will refer to one created after it.
+        apply_changes(&[set(host, r"C:\a;C:\b")]).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let host_value = format!(r"%{new}%;C:\b");
+            let new_value = r"%USERPROFILE%\moved";
+
+            // Written naively (value in place, new one appended), Windows can't resolve it.
+            apply_changes(&[set(new, new_value), set(host, &host_value)]).unwrap();
+            assert_eq!(get(host).unwrap(), host_value);
+            apply_changes(&[Change { scope: Scope::User, name: new.into(), op: ChangeOp::Delete }]).unwrap();
+            apply_changes(&[set(host, r"C:\a;C:\b")]).unwrap();
+
+            // Through the plan it resolves. Only this test's two variables are edited, and
+            // the plan only touches what differs, so other variables are left alone.
+            let saved = read_all().unwrap();
+            let mut work = saved.clone();
+            work.set(Scope::User, Var { name: host.into(), value: host_value.clone(), expand: true });
+            work.set(Scope::User, Var { name: new.into(), value: new_value.into(), expand: true });
+            let changes = plan(&saved, &work, &Default::default()).changes;
+            assert!(changes.iter().all(|c| c.name == host || c.name == new), "{changes:?}");
+            apply_changes(&changes).unwrap();
+            let profile = std::env::var("USERPROFILE").unwrap();
+            assert_eq!(get(host).unwrap(), format!(r"{profile}\moved;C:\b"));
+        });
+        cleanup();
+        assert!(read_all().unwrap().find(Scope::User, host).is_none());
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
     }
 
     #[test]

@@ -37,14 +37,28 @@ pub enum Filter {
 pub enum Issue {
     NotFound,
     Unresolved,
+    /// Refers to an expand value that Windows only sets later.
+    OutOfOrder,
     Duplicate,
 }
 
 impl Issue {
+    /// Fits under a list entry; the full `label` shows on hover.
+    pub fn short(self) -> &'static str {
+        match self {
+            Issue::NotFound => "Folder not found",
+            Issue::Unresolved => "Refers to a variable that is not defined",
+            Issue::OutOfOrder => "Not expanded by Windows: refers to a variable set later",
+            Issue::Duplicate => "Duplicate of an entry above",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Issue::NotFound => "Folder not found",
             Issue::Unresolved => "Refers to a variable that is not defined",
+            Issue::OutOfOrder => "Windows expands variables in the order they were created, and this refers to one \
+                created later, so new programs see the literal %NAME% text. Use \"Fix order\" in the status bar.",
             Issue::Duplicate => "Duplicate of an entry above",
         }
     }
@@ -88,6 +102,8 @@ pub struct Derived {
     pub changes: Vec<Change>,
     pub paths: Vec<String>,
     pub bad_paths: usize,
+    /// Variables Windows will leave partly unexpanded because of registry order.
+    pub misordered: Vec<(Scope, String)>,
 }
 
 impl Derived {
@@ -145,10 +161,20 @@ pub struct App {
     pub sel: [Option<String>; 2],
     /// Checked entries of the open list, by position (a list may hold duplicates).
     pub checked: HashSet<usize>,
+    /// Variables to re-create on apply so Windows expands their references (scope, lowercase name).
+    pub force: HashSet<(Scope, String)>,
     pub reveal: HashSet<(Scope, String)>,
     pub new_entry: String,
     /// Index of the list entry being dragged.
     pub drag: Option<usize>,
+    /// The list entry being edited in place: position and the text so far.
+    pub editing: Option<(usize, String)>,
+    /// Give the in-place editor keyboard focus on its first frame.
+    pub editing_focus: bool,
+    /// Scroll the open list to its end next frame (after adding an entry).
+    pub entries_to_end: bool,
+    /// The query the open list last scrolled to the first match for.
+    pub scrolled_query: String,
     pub dialog: Dialog,
     pub toast: Option<Toast>,
 
@@ -206,9 +232,14 @@ impl App {
             filter: Filter::All,
             sel: [Some("Path".into()), Some("Path".into())],
             checked: HashSet::new(),
+            force: HashSet::new(),
             reveal: HashSet::new(),
             new_entry: String::new(),
             drag: None,
+            editing: None,
+            editing_focus: false,
+            entries_to_end: false,
+            scrolled_query: String::new(),
             dialog: Dialog::None,
             toast: None,
             elevated,
@@ -271,27 +302,40 @@ impl App {
     }
 
     fn compute(&self) -> Derived {
-        let ex = Expander::new(&self.work);
+        let plan = plan(&self.saved, &self.work, &self.force);
+        // Expand against the order the registry will have after applying.
+        let ex = Expander::new(&plan.env);
         let mut d = Derived::default();
+        let refs_issue = |scope: Scope, e: &str| {
+            let left = references(e);
+            if left.is_empty() {
+                None
+            } else if left.iter().any(|r| ex.defined(scope, r)) {
+                Some(Issue::OutOfOrder)
+            } else {
+                Some(Issue::Unresolved)
+            }
+        };
         for scope in Scope::ALL {
             let mut infos = Vec::new();
             for var in self.work.get(scope) {
                 let is_list = self.is_list(&var.name, &var.value);
-                let exp = if var.expand { ex.expand(scope, &var.value) } else { var.value.clone() };
+                let exp = if var.expand { ex.expand_in(scope, &var.name, &var.value) } else { var.value.clone() };
                 let len = var.len_utf16();
                 let mut notes: Vec<String> = Vec::new();
                 let mut entries = Vec::new();
                 if is_list {
                     let mut seen = HashSet::new();
-                    let (mut missing, mut unresolved, mut dupes) = (0, 0, 0);
+                    let (mut missing, mut unresolved, mut misordered, mut dupes) = (0, 0, 0, 0);
                     for raw in split_list(&var.value) {
-                        let e = if var.expand { ex.expand(scope, &raw) } else { raw.clone() };
+                        let e = if var.expand { ex.expand_in(scope, &var.name, &raw) } else { raw.clone() };
+                        let refs = if var.expand { refs_issue(scope, &e) } else { None };
                         let issue = if !seen.insert(path_key(&e)) {
                             dupes += 1;
                             Some(Issue::Duplicate)
-                        } else if var.expand && has_reference(&e) {
-                            unresolved += 1;
-                            Some(Issue::Unresolved)
+                        } else if let Some(issue) = refs {
+                            if issue == Issue::OutOfOrder { misordered += 1 } else { unresolved += 1 }
+                            Some(issue)
                         } else if is_abs_path(&e) {
                             d.paths.push(e.clone());
                             (self.validator.exists(&e) == Some(false)).then(|| {
@@ -312,12 +356,22 @@ impl App {
                     if unresolved > 0 {
                         notes.push(plural(unresolved, "entry refers", "entries refer") + " to an undefined variable");
                     }
+                    if misordered > 0 {
+                        notes.push(
+                            plural(misordered, "entry refers", "entries refer")
+                                + " to a variable Windows sets later, so it stays unexpanded",
+                        );
+                        d.misordered.push((scope, var.name.to_lowercase()));
+                    }
                     if dupes > 0 {
                         notes.push(plural(dupes, "duplicate entry", "duplicate entries"));
                     }
                     d.bad_paths += missing;
-                } else if var.expand && has_reference(&exp) {
-                    notes.push("Refers to a variable that is not defined".into());
+                } else if let Some(issue) = var.expand.then(|| refs_issue(scope, &exp)).flatten() {
+                    if issue == Issue::OutOfOrder {
+                        d.misordered.push((scope, var.name.to_lowercase()));
+                    }
+                    notes.push(issue.label().into());
                 } else if is_abs_path(&exp) && !exp.contains(';') {
                     d.paths.push(exp.clone());
                     if self.validator.exists(&exp) == Some(false) {
@@ -342,6 +396,8 @@ impl App {
                     len,
                 });
             }
+            // Shown alphabetically; `work` itself keeps registry order.
+            infos.sort_by_key(|i| i.var.name.to_lowercase());
             match scope {
                 Scope::User => d.user = infos,
                 Scope::System => d.system = infos,
@@ -365,7 +421,7 @@ impl App {
                 eff,
             });
         }
-        d.changes = diff(&self.saved, &self.work);
+        d.changes = plan.changes;
         d
     }
 
@@ -380,6 +436,8 @@ impl App {
         self.checked.clear();
         self.new_entry.clear();
         self.drag = None;
+        self.editing = None;
+        self.scrolled_query.clear();
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
@@ -387,6 +445,8 @@ impl App {
             self.tab = tab;
             self.checked.clear();
             self.drag = None;
+            self.editing = None;
+            self.scrolled_query.clear();
         }
     }
 
@@ -411,8 +471,42 @@ impl App {
         self.checked = self.checked.iter().filter_map(|&i| f(i)).collect();
     }
 
+    /// Start editing entry `index` of the open list in place.
+    pub fn start_entry_edit(&mut self, index: usize, text: &str) {
+        self.editing = Some((index, text.to_owned()));
+        self.editing_focus = true;
+    }
+
+    /// Replace entry `index` with `text`. Text with `;` becomes several entries; empty text removes it.
+    pub fn replace_entry(&mut self, scope: Scope, name: &str, index: usize, text: &str) {
+        self.editing = None;
+        let parts = split_list(text);
+        let delta = parts.len() as isize - 1;
+        let mut done = false;
+        self.edit_list(scope, name, |items| {
+            if index < items.len() && (items[index] != text.trim() || delta != 0) {
+                items.splice(index..=index, parts);
+                done = true;
+            }
+        });
+        if done && delta != 0 {
+            self.remap_checked(|i| match i.cmp(&index) {
+                std::cmp::Ordering::Less => Some(i),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some((i as isize + delta) as usize),
+            });
+        }
+    }
+
+    /// Re-create the variables Windows can't fully expand, so their references resolve.
+    pub fn fix_order(&mut self) {
+        self.force.extend(self.derived.misordered.iter().cloned());
+        self.touch();
+    }
+
     /// Move entry `from` so it ends up at position `to`.
     pub fn move_entry(&mut self, scope: Scope, name: &str, from: usize, to: usize) {
+        self.editing = None;
         if from == to {
             return;
         }
@@ -440,6 +534,7 @@ impl App {
     }
 
     pub fn remove_entry(&mut self, scope: Scope, name: &str, index: usize) {
+        self.editing = None;
         self.edit_list(scope, name, |items| {
             if index < items.len() {
                 items.remove(index);
@@ -454,6 +549,7 @@ impl App {
 
     /// Remove every checked entry.
     pub fn remove_checked(&mut self, scope: Scope, name: &str) {
+        self.editing = None;
         let gone = std::mem::take(&mut self.checked);
         self.edit_list(scope, name, |items| {
             let mut i = 0;
@@ -466,7 +562,9 @@ impl App {
 
     pub fn discard(&mut self) {
         self.work = self.saved.clone();
+        self.force.clear();
         self.checked.clear();
+        self.editing = None;
         self.toast = None;
         self.touch();
     }
@@ -503,10 +601,11 @@ impl App {
     fn sync_external(&mut self) {
         let Ok(fresh) = winenv::read_all() else { return };
         if fresh != self.saved {
-            let pending = diff(&self.saved, &self.work);
+            let pending = plan(&self.saved, &self.work, &self.force).changes;
             self.work = rebase(&fresh, &pending);
             self.saved = fresh;
             self.checked.clear();
+            self.editing = None;
             self.touch();
         }
     }
@@ -551,6 +650,7 @@ impl App {
         if let Some(fresh) = out.fresh {
             self.work = rebase(&fresh, &out.failed);
             self.saved = fresh;
+            self.force.clear();
             self.checked.clear();
         }
         self.last_backup = store::list_backups().first().map(|b| b.backup.created);
